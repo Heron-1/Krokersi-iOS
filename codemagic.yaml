@@ -21,22 +21,39 @@ workflows:
           rm -rf ios
           chmod -R +x node_modules/.bin/ || true
           npx cap add ios
-          
+
           if [ -f "assets/icon.jpg" ]; then
             cp assets/icon.jpg assets/icon.png
           fi
-          
+
           npx capacitor-assets generate --ios
           npx cap sync ios
+
+          cp ios-custom/AppDelegate.swift ios/App/App/AppDelegate.swift
+          cp ios-custom/App.entitlements ios/App/App/App.entitlements
+
           cd ios/App
-          
+
+          python3 -c '
+          import re
+          p = "App.xcodeproj/project.pbxproj"
+          s = open(p).read()
+          if "CODE_SIGN_ENTITLEMENTS" not in s:
+              s = re.sub(r"(INFOPLIST_FILE = \"?App/Info\.plist\"?;)", r"\1\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = App/App.entitlements;", s)
+              open(p, "w").write(s)
+          '
+
+          /usr/libexec/PlistBuddy -c "Add :NSHealthShareUsageDescription string 'Aplikacja Krokersi odczytuje liczbę kroków z Apple Zdrowie, aby synchronizować aktywność ze smartwatcha i zliczać wyniki w rywalizacjach.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSHealthShareUsageDescription 'Aplikacja Krokersi odczytuje liczbę kroków z Apple Zdrowie, aby synchronizować aktywność ze smartwatcha i zliczać wyniki w rywalizacjach.'" App/Info.plist
           /usr/libexec/PlistBuddy -c "Add :NSMotionUsageDescription string 'Aplikacja Krokersi używa czujników do zliczania kroków.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSMotionUsageDescription 'Aplikacja Krokersi używa czujników do zliczania kroków.'" App/Info.plist
           /usr/libexec/PlistBuddy -c "Add :NSLocationWhenInUseUsageDescription string 'Aplikacja Krokersi używa GPS do zapisu trasy na mapie.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSLocationWhenInUseUsageDescription 'Aplikacja Krokersi używa GPS do zapisu trasy na mapie.'" App/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Aplikacja wymaga dostępu do aparatu, aby móc zrobić zdjęcie i ustawić je jako awatar w profilu użytkownika.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSCameraUsageDescription 'Aplikacja wymaga dostępu do aparatu, aby móc zrobić zdjęcie i ustawić je jako awatar w profilu użytkownika.'" App/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 'Aplikacja wymaga dostępu do galerii, abyś mógł wybrać zdjęcie i ustawić je jako awatar w profilu użytkownika.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryUsageDescription 'Aplikacja wymaga dostępu do galerii, abyś mógł wybrać zdjęcie i ustawić je jako awatar w profilu użytkownika.'" App/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string 'Aplikacja wymaga dostępu do dodawania zdjęć do biblioteki.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryAddUsageDescription 'Aplikacja wymaga dostępu do dodawania zdjęć do biblioteki.'" App/Info.plist
           /usr/libexec/PlistBuddy -c "Add :GADApplicationIdentifier string 'ca-app-pub-6681851361306996~8893544009'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :GADApplicationIdentifier 'ca-app-pub-6681851361306996~8893544009'" App/Info.plist
           /usr/libexec/PlistBuddy -c "Add :NSUserTrackingUsageDescription string 'Zgoda na reklamy pozwala utrzymać darmową wersję Krokersów.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSUserTrackingUsageDescription 'Zgoda na reklamy pozwala utrzymać darmową wersję Krokersów.'" App/Info.plist
-          
+
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" App/Info.plist
-          
+
           xcode-project use-profiles
           xcode-project build-ipa --project "App.xcodeproj" --scheme "App"
     artifacts:
