@@ -55,9 +55,14 @@ workflows:
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" App/Info.plist
 
           xcode-project use-profiles
-          xcode-project build-ipa --project "App.xcodeproj" --scheme "App"
+          if ! xcode-project build-ipa --project "App.xcodeproj" --scheme "App"; then
+            echo "===== XCODEBUILD ERRORS ====="
+            grep -iE "error:|provisioning|entitlement|codesign|swiftcompile|failed" /tmp/xcodebuild_logs/*.log 2>/dev/null | tail -n 80 || true
+            exit 65
+          fi
     artifacts:
       - ios/App/build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
     publishing:
       app_store_connect:
         auth: integration
