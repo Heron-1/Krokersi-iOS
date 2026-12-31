@@ -9,7 +9,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        KrokersiHealthManager.shared.setupBackgroundDeliveryIfAuthorized()
         DispatchQueue.main.async { [weak self] in
             self?.attachHealthBridgeIfReady()
         }
@@ -66,7 +65,10 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
     private static let modeWatchOnly = "watch_only"
     private static let modePhoneOnly = "phone_only"
 
-    private let healthStore = HKHealthStore()
+    private lazy var healthStore: HKHealthStore? = {
+        return HKHealthStore.isHealthDataAvailable() ? HKHealthStore() : nil
+    }()
+
     private let defaults = UserDefaults.standard
     private let syncQueue = DispatchQueue(label: "pl.krokersi.healthkit.sync", qos: .utility)
 
@@ -91,25 +93,33 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
     // MARK: - WebView Bridge Attachment
 
     func attach(to webView: WKWebView) {
-        if attachedWebView === webView {
-            injectBootstrap(into: webView)
-            return
-        }
-        if let old = attachedWebView {
-            old.configuration.userContentController.removeScriptMessageHandler(forName: Self.handlerName)
-        }
-        attachedWebView = webView
-        let ucc = webView.configuration.userContentController
-        ucc.removeScriptMessageHandler(forName: Self.handlerName)
-        ucc.add(self, name: Self.handlerName)
+        let work = {
+            if self.attachedWebView === webView {
+                self.injectBootstrap(into: webView)
+                return
+            }
+            if let old = self.attachedWebView {
+                old.configuration.userContentController.removeScriptMessageHandler(forName: Self.handlerName)
+            }
+            self.attachedWebView = webView
+            let ucc = webView.configuration.userContentController
+            ucc.removeScriptMessageHandler(forName: Self.handlerName)
+            ucc.add(self, name: Self.handlerName)
 
-        let script = WKUserScript(
-            source: Self.bootstrapJS(initialSteps: getCachedEffectiveTodaySteps(), mode: getStepMode()),
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
-        )
-        ucc.addUserScript(script)
-        injectBootstrap(into: webView)
+            let script = WKUserScript(
+                source: Self.bootstrapJS(initialSteps: self.getCachedEffectiveTodaySteps(), mode: self.getStepMode()),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+            ucc.addUserScript(script)
+            self.injectBootstrap(into: webView)
+        }
+
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
     }
 
     private func injectBootstrap(into webView: WKWebView) {
@@ -255,24 +265,27 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
 
     private func handleSetUserId(_ newUid: String) {
         guard !newUid.isEmpty else { return }
-        let prev = getUserId()
-        if !prev.isEmpty && prev != newUid {
-            defaults.set(newUid, forKey: "krokersi_user_id")
-            defaults.set("", forKey: "krokersi_today_date")
-            defaults.set(0, forKey: "krokersi_today_raw_steps")
-            defaults.set(0, forKey: "krokersi_today_watch_steps")
-            defaults.set(0, forKey: "krokersi_today_phone_steps")
-            defaults.set(0, forKey: "krokersi_today_all_steps")
-            defaults.set(0, forKey: "krokersi_today_steps")
-            defaults.set(0, forKey: "krokersi_admin_offset_today")
-            defaults.set("", forKey: "krokersi_admin_offset_date")
-            defaults.set(0.0, forKey: "krokersi_last_sync_ts")
-            lastAutoSyncTime = 0
-        } else if prev != newUid {
-            defaults.set(newUid, forKey: "krokersi_user_id")
+        syncQueue.async { [weak self] in
+            guard let self = self else { return }
+            let prev = self.getUserId()
+            if !prev.isEmpty && prev != newUid {
+                self.defaults.set(newUid, forKey: "krokersi_user_id")
+                self.defaults.set("", forKey: "krokersi_today_date")
+                self.defaults.set(0, forKey: "krokersi_today_raw_steps")
+                self.defaults.set(0, forKey: "krokersi_today_watch_steps")
+                self.defaults.set(0, forKey: "krokersi_today_phone_steps")
+                self.defaults.set(0, forKey: "krokersi_today_all_steps")
+                self.defaults.set(0, forKey: "krokersi_today_steps")
+                self.defaults.set(0, forKey: "krokersi_admin_offset_today")
+                self.defaults.set("", forKey: "krokersi_admin_offset_date")
+                self.defaults.set(0.0, forKey: "krokersi_last_sync_ts")
+                self.lastAutoSyncTime = 0
+            } else if prev != newUid {
+                self.defaults.set(newUid, forKey: "krokersi_user_id")
+            }
+            self.setupBackgroundDeliveryIfAuthorized()
+            self.syncOnForegroundIfNeeded()
         }
-        setupBackgroundDeliveryIfAuthorized()
-        syncOnForegroundIfNeeded()
     }
 
     private func handleSetStepMode(_ rawMode: String) {
@@ -305,18 +318,23 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
     // MARK: - HealthKit Authorization & Background Delivery
 
     private func checkAuthorizationState(completion: @escaping (Bool, Bool) -> Void) {
-        let available = HKHealthStore.isHealthDataAvailable()
-        guard available, let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else {
+        guard HKHealthStore.isHealthDataAvailable(),
+              let store = healthStore,
+              let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else {
             completion(false, false)
             return
         }
-        healthStore.getRequestStatusForAuthorization(toShare: [], read: [stepType]) { status, _ in
-            let connected = (status == .unnecessary)
-            completion(true, connected)
+        store.getRequestStatusForAuthorization(toShare: [], read: [stepType]) { status, error in
+            if error != nil {
+                completion(true, false)
+                return
+            }
+            completion(true, status == .unnecessary)
         }
     }
 
     func setupBackgroundDeliveryIfAuthorized() {
+        guard !getUserId().isEmpty else { return }
         checkAuthorizationState { [weak self] available, connected in
             guard let self = self, available, connected else { return }
             self.registerObserverQuery()
@@ -324,66 +342,73 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
     }
 
     private func registerObserverQuery() {
-        guard let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return }
-        if observerQuery != nil { return }
+        syncQueue.async { [weak self] in
+            guard let self = self,
+                  self.observerQuery == nil,
+                  let store = self.healthStore,
+                  let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return }
 
-        let query = HKObserverQuery(sampleType: stepType, predicate: nil) { [weak self] _, completionHandler, error in
-            guard let self = self else {
-                completionHandler()
-                return
+            let query = HKObserverQuery(sampleType: stepType, predicate: nil) { [weak self] _, completionHandler, error in
+                guard let self = self, error == nil else {
+                    completionHandler()
+                    return
+                }
+                self.syncQueue.async {
+                    let now = Date().timeIntervalSince1970
+                    if (now - self.lastBgObserverSyncTime) < 180.0 || self.getUserId().isEmpty {
+                        completionHandler()
+                        return
+                    }
+                    self.lastBgObserverSyncTime = now
+                    self.performSync(forceOverride: false, userInitiated: false) { _ in
+                        completionHandler()
+                    }
+                }
             }
-            if error != nil {
-                completionHandler()
-                return
-            }
-            let now = Date().timeIntervalSince1970
-            if (now - self.lastBgObserverSyncTime) < 180.0 || self.getUserId().isEmpty {
-                completionHandler()
-                return
-            }
-            self.lastBgObserverSyncTime = now
-            self.performSync(forceOverride: false, userInitiated: false) { _ in
-                completionHandler()
-            }
+            self.observerQuery = query
+            store.execute(query)
+            store.enableBackgroundDelivery(for: stepType, frequency: .immediate) { _, _ in }
         }
-        observerQuery = query
-        healthStore.execute(query)
-        healthStore.enableBackgroundDelivery(for: stepType, frequency: .immediate) { _, _ in }
     }
 
     func syncOnForegroundIfNeeded() {
-        guard !getUserId().isEmpty else { return }
-        let now = Date().timeIntervalSince1970
-        if (now - lastAutoSyncTime) < 30.0 {
-            pushStatusToWeb()
-            return
-        }
-        checkAuthorizationState { [weak self] available, connected in
-            guard let self = self else { return }
-            if available && connected {
-                self.lastAutoSyncTime = Date().timeIntervalSince1970
-                self.registerObserverQuery()
-                self.performSync(forceOverride: false, userInitiated: false, completion: nil)
-            } else {
+        syncQueue.async { [weak self] in
+            guard let self = self, !self.getUserId().isEmpty else { return }
+            let now = Date().timeIntervalSince1970
+            if (now - self.lastAutoSyncTime) < 30.0 {
                 self.pushStatusToWeb()
+                return
+            }
+            self.checkAuthorizationState { [weak self] available, connected in
+                guard let self = self else { return }
+                if available && connected {
+                    self.syncQueue.async {
+                        self.lastAutoSyncTime = Date().timeIntervalSince1970
+                    }
+                    self.registerObserverQuery()
+                    self.performSync(forceOverride: false, userInitiated: false, completion: nil)
+                } else {
+                    self.pushStatusToWeb()
+                }
             }
         }
     }
 
     private func connectHealthKit() {
         guard HKHealthStore.isHealthDataAvailable(),
+              let store = healthStore,
               let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else {
             emitError("Apple Zdrowie (HealthKit) nie jest dostępne na tym urządzeniu.")
             pushStatusToWeb()
             return
         }
 
-        healthStore.getRequestStatusForAuthorization(toShare: [], read: [stepType]) { [weak self] status, _ in
+        store.getRequestStatusForAuthorization(toShare: [], read: [stepType]) { [weak self] status, _ in
             guard let self = self else { return }
             if status == .unnecessary {
                 self.openHealthSettings()
             } else {
-                self.healthStore.requestAuthorization(toShare: [], read: [stepType]) { success, error in
+                store.requestAuthorization(toShare: [], read: [stepType]) { success, error in
                     if success {
                         self.registerObserverQuery()
                         self.performSync(forceOverride: false, userInitiated: true, completion: nil)
@@ -398,6 +423,7 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
 
     private func requestAuthorizationIfNeededAndSync(forceOverride: Bool, userInitiated: Bool) {
         guard HKHealthStore.isHealthDataAvailable(),
+              let store = healthStore,
               let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else {
             if userInitiated {
                 emitError("Apple Zdrowie (HealthKit) nie jest dostępne na tym urządzeniu.")
@@ -406,10 +432,10 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
             return
         }
 
-        healthStore.getRequestStatusForAuthorization(toShare: [], read: [stepType]) { [weak self] status, _ in
+        store.getRequestStatusForAuthorization(toShare: [], read: [stepType]) { [weak self] status, _ in
             guard let self = self else { return }
             if status == .shouldRequest {
-                self.healthStore.requestAuthorization(toShare: [], read: [stepType]) { success, error in
+                store.requestAuthorization(toShare: [], read: [stepType]) { success, error in
                     if success {
                         self.registerObserverQuery()
                         self.performSync(forceOverride: forceOverride, userInitiated: userInitiated, completion: nil)
@@ -472,12 +498,16 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
         let bundle = sample.sourceRevision.source.bundleIdentifier.lowercased()
         let product = (sample.sourceRevision.productType ?? "").lowercased()
         let model = (sample.device?.model ?? "").lowercased()
+        let rawName = sample.sourceRevision.source.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerName = rawName.lowercased()
 
         if product.hasPrefix("watch") || model.contains("watch") {
             return "Apple Watch"
         }
-        if bundle.contains("garmin") { return "Garmin Connect" }
-        if bundle.contains("huami") || bundle.contains("zepp") || bundle.contains("amazfit") { return "Zepp (Amazfit)" }
+        if bundle.contains("garmin") || lowerName.contains("garmin") { return "Garmin Connect" }
+        if bundle.contains("huami") || bundle.contains("zepp") || bundle.contains("amazfit") || lowerName.contains("zepp") || lowerName.contains("amazfit") {
+            return "Zepp (Amazfit)"
+        }
         if bundle.contains("xiaomi") || bundle.contains("mihealth") { return "Mi Fitness" }
         if bundle.contains("fitbit") { return "Fitbit" }
         if bundle.contains("polar") { return "Polar Flow" }
@@ -487,8 +517,7 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
         if bundle.contains("coros") { return "COROS" }
         if bundle.contains("strava") { return "Strava" }
 
-        let name = sample.sourceRevision.source.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? "Smartwatch" : name
+        return rawName.isEmpty ? "Smartwatch" : rawName
     }
 
     private func notManualPredicate() -> NSPredicate {
@@ -496,21 +525,23 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
         return NSCompoundPredicate(notPredicateWithSubpredicate: isManual)
     }
 
-    private func queryCumulativeSum(stepType: HKQuantityType, predicate: NSPredicate, completion: @escaping (Int) -> Void) {
+    private func queryCumulativeSum(store: HKHealthStore, stepType: HKQuantityType, predicate: NSPredicate, completion: @escaping (Int) -> Void) {
         let q = HKStatisticsQuery(quantityType: stepType, quantitySamplePredicate: predicate, options: .cumulativeSum) { _, result, _ in
             let count = Int((result?.sumQuantity()?.doubleValue(for: .count()) ?? 0.0).rounded())
             completion(max(0, min(count, Self.maxDailySteps)))
         }
-        healthStore.execute(q)
+        store.execute(q)
     }
 
-    private func fetchDayStats(dayOffset: Int, stepType: HKQuantityType, completion: @escaping (DayHealthStats) -> Void) {
+    private func fetchDayStats(store: HKHealthStore, dayOffset: Int, stepType: HKQuantityType, completion: @escaping (DayHealthStats) -> Void) {
         let cal = Calendar.current
         let now = Date()
         let todayStart = cal.startOfDay(for: now)
         guard let dayStart = cal.date(byAdding: .day, value: -dayOffset, to: todayStart),
               let nextDayStart = cal.date(byAdding: .day, value: 1, to: dayStart) else {
-            completion(DayHealthStats(dayKey: todayDateStr(), autoSteps: 0, watchSteps: 0, phoneSteps: 0, ignoredManual: 0, watchSourceCounts: [:]))
+            syncQueue.async {
+                completion(DayHealthStats(dayKey: self.todayDateStr(), autoSteps: 0, watchSteps: 0, phoneSteps: 0, ignoredManual: 0, watchSourceCounts: [:]))
+            }
             return
         }
         let dayEnd = (dayOffset == 0) ? now : nextDayStart
@@ -555,9 +586,11 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
             var phoneSum = 0
 
             group.enter()
-            self.queryCumulativeSum(stepType: stepType, predicate: autoPred) { val in
-                autoSum = val
-                group.leave()
+            self.queryCumulativeSum(store: store, stepType: stepType, predicate: autoPred) { val in
+                self.syncQueue.async {
+                    autoSum = val
+                    group.leave()
+                }
             }
 
             if !watchSources.isEmpty {
@@ -565,9 +598,11 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
                 let wPred = NSCompoundPredicate(andPredicateWithSubpredicates: [
                     datePred, nonManual, HKQuery.predicateForObjects(from: watchSources)
                 ])
-                self.queryCumulativeSum(stepType: stepType, predicate: wPred) { val in
-                    watchSum = val
-                    group.leave()
+                self.queryCumulativeSum(store: store, stepType: stepType, predicate: wPred) { val in
+                    self.syncQueue.async {
+                        watchSum = val
+                        group.leave()
+                    }
                 }
             }
 
@@ -576,9 +611,11 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
                 let pPred = NSCompoundPredicate(andPredicateWithSubpredicates: [
                     datePred, nonManual, HKQuery.predicateForObjects(from: phoneSources)
                 ])
-                self.queryCumulativeSum(stepType: stepType, predicate: pPred) { val in
-                    phoneSum = val
-                    group.leave()
+                self.queryCumulativeSum(store: store, stepType: stepType, predicate: pPred) { val in
+                    self.syncQueue.async {
+                        phoneSum = val
+                        group.leave()
+                    }
                 }
             }
 
@@ -593,7 +630,7 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
                 ))
             }
         }
-        healthStore.execute(sampleQuery)
+        store.execute(sampleQuery)
     }
 
     // MARK: - Full 3-Day Sync to api_kroki.php
@@ -617,6 +654,7 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
                 return
             }
             guard HKHealthStore.isHealthDataAvailable(),
+                  let store = self.healthStore,
                   let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else {
                 if userInitiated {
                     self.emitSyncComplete(success: false, todaySteps: 0, watchToday: 0, allToday: 0, phoneToday: 0, sourceName: "", ignoredManual: 0, error: "HealthKit niedostępny")
@@ -631,9 +669,11 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
 
             for offset in 0..<3 {
                 group.enter()
-                self.fetchDayStats(dayOffset: offset, stepType: stepType) { stats in
-                    dayResults[offset] = stats
-                    group.leave()
+                self.fetchDayStats(store: store, dayOffset: offset, stepType: stepType) { stats in
+                    self.syncQueue.async {
+                        dayResults[offset] = stats
+                        group.leave()
+                    }
                 }
             }
 
