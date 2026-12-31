@@ -12,12 +12,16 @@ workflows:
     scripts:
       - name: Instalacja i Build
         script: |
+          set -euo pipefail
+
           npm install
           npm install cordova-plugin-pedometer
           npm install @capacitor-community/admob
           npm install @capacitor/assets --no-save
+
           mkdir -p www
           echo "<!DOCTYPE html><html><head><title>Krokersi</title></head><body></body></html>" > www/index.html
+
           rm -rf ios
           chmod -R +x node_modules/.bin/ || true
           npx cap add ios
@@ -42,18 +46,25 @@ workflows:
           pbx_path = "App.xcodeproj/project.pbxproj"
           with open(pbx_path, "r", encoding="utf-8") as f:
               s = f.read()
+
           if "CODE_SIGN_ENTITLEMENTS" not in s:
-              s = re.sub(
+              s, count = re.subn(
                   r'(INFOPLIST_FILE = "?App/Info\.plist"?;)',
                   r'\1\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = App/App.entitlements;',
                   s,
               )
+              assert count > 0, "Nie znaleziono INFOPLIST_FILE w project.pbxproj"
               with open(pbx_path, "w", encoding="utf-8") as f:
                   f.write(s)
+
+          assert "CODE_SIGN_ENTITLEMENTS = App/App.entitlements;" in s, "Brak CODE_SIGN_ENTITLEMENTS w project.pbxproj"
 
           plist_path = "App/Info.plist"
           with open(plist_path, "rb") as f:
               plist = plistlib.load(f)
+
+          gad_id = "ca-app-pub-6681851361306996~8893544009"
+          assert re.fullmatch(r"ca-app-pub-\d+~\d+", gad_id), f"Nieprawidlowy GADApplicationIdentifier: {gad_id}"
 
           plist["NSHealthShareUsageDescription"] = "Aplikacja Krokersi odczytuje liczbę kroków z Apple Zdrowie, aby synchronizować aktywność ze smartwatcha i zliczać wyniki w rywalizacjach."
           plist["NSHealthUpdateUsageDescription"] = "Aplikacja Krokersi może zapisywać dane aktywności w Apple Zdrowie."
@@ -63,17 +74,33 @@ workflows:
           plist["NSCameraUsageDescription"] = "Aplikacja wymaga dostępu do aparatu, aby móc zrobić zdjęcie i ustawić je jako awatar w profilu użytkownika."
           plist["NSPhotoLibraryUsageDescription"] = "Aplikacja wymaga dostępu do galerii, abyś mógł wybrać zdjęcie i ustawić je jako awatar w profilu użytkownika."
           plist["NSPhotoLibraryAddUsageDescription"] = "Aplikacja wymaga dostępu do dodawania zdjęć do biblioteki."
-          plist["GADApplicationIdentifier"] = "ca-app-pub-6681851361306996~8893544009"
+          plist["GADApplicationIdentifier"] = gad_id
           plist["NSUserTrackingUsageDescription"] = "Zgoda na reklamy pozwala utrzymać darmową wersję Krokersów."
+          plist["ITSAppUsesNonExemptEncryption"] = False
+
+          sk_items = plist.get("SKAdNetworkItems", [])
+          if not any(isinstance(x, dict) and x.get("SKAdNetworkIdentifier") == "cstr6suwn9.skadnetwork" for x in sk_items):
+              sk_items.append({"SKAdNetworkIdentifier": "cstr6suwn9.skadnetwork"})
+          plist["SKAdNetworkItems"] = sk_items
+
           plist["CFBundleShortVersionString"] = "1.0.1"
           plist["CFBundleVersion"] = str(os.environ.get("BUILD_NUMBER", "1"))
 
           with open(plist_path, "wb") as f:
               plistlib.dump(plist, f)
 
-          print("Verified GADApplicationIdentifier:", repr(plist["GADApplicationIdentifier"]))
-          print("Verified Version:", plist["CFBundleShortVersionString"], plist["CFBundleVersion"])
+          with open(plist_path, "rb") as f:
+              check = plistlib.load(f)
+
+          for key in ["GADApplicationIdentifier", "NSHealthShareUsageDescription", "NSMotionUsageDescription"]:
+              val = check.get(key, "")
+              assert isinstance(val, str) and val and not val.startswith("'") and not val.endswith("'"), f"Bledna wartosc klucza {key}: {val!r}"
+
+          print("OK Info.plist:", check["CFBundleShortVersionString"], check["CFBundleVersion"], check["GADApplicationIdentifier"])
           PYEOF
+
+          plutil -lint App/Info.plist
+          plutil -lint App/App.entitlements
 
           xcode-project use-profiles
           if ! xcode-project build-ipa --project "App.xcodeproj" --scheme "App"; then
@@ -81,6 +108,22 @@ workflows:
             grep -iE "error:|provisioning|entitlement|codesign|swiftcompile|failed" /tmp/xcodebuild_logs/*.log 2>/dev/null | tail -n 80 || true
             exit 65
           fi
+
+          IPA_FILE=$(ls build/ios/ipa/*.ipa | head -n 1)
+          python3 - "$IPA_FILE" <<'PYEOF'
+          import plistlib
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1], "r") as zf:
+              info_entry = next(n for n in zf.namelist() if n.endswith(".app/Info.plist"))
+              info = plistlib.loads(zf.read(info_entry))
+              print("IPA Info.plist verified:")
+              print("  Bundle:", info.get("CFBundleIdentifier"))
+              print("  Version:", info.get("CFBundleShortVersionString"), info.get("CFBundleVersion"))
+              print("  GADApplicationIdentifier:", repr(info.get("GADApplicationIdentifier")))
+              print("  NSHealthShareUsageDescription:", repr(info.get("NSHealthShareUsageDescription")))
+          PYEOF
     artifacts:
       - ios/App/build/ios/ipa/*.ipa
       - /tmp/xcodebuild_logs/*.log
