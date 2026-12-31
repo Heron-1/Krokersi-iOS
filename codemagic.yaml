@@ -34,28 +34,46 @@ workflows:
 
           cd ios/App
 
-          python3 -c '
+          python3 - <<'PYEOF'
+          import os
+          import plistlib
           import re
-          p = "App.xcodeproj/project.pbxproj"
-          s = open(p).read()
+
+          pbx_path = "App.xcodeproj/project.pbxproj"
+          with open(pbx_path, "r", encoding="utf-8") as f:
+              s = f.read()
           if "CODE_SIGN_ENTITLEMENTS" not in s:
-              s = re.sub(r"(INFOPLIST_FILE = \"?App/Info\.plist\"?;)", r"\1\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = App/App.entitlements;", s)
-              open(p, "w").write(s)
-          '
+              s = re.sub(
+                  r'(INFOPLIST_FILE = "?App/Info\.plist"?;)',
+                  r'\1\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = App/App.entitlements;',
+                  s,
+              )
+              with open(pbx_path, "w", encoding="utf-8") as f:
+                  f.write(s)
 
-          /usr/libexec/PlistBuddy -c "Add :NSHealthShareUsageDescription string 'Aplikacja Krokersi odczytuje liczbę kroków z Apple Zdrowie, aby synchronizować aktywność ze smartwatcha i zliczać wyniki w rywalizacjach.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSHealthShareUsageDescription 'Aplikacja Krokersi odczytuje liczbę kroków z Apple Zdrowie, aby synchronizować aktywność ze smartwatcha i zliczać wyniki w rywalizacjach.'" App/Info.plist
-          /usr/libexec/PlistBuddy -c "Add :NSHealthUpdateUsageDescription string 'Aplikacja Krokersi może zapisywać dane aktywności w Apple Zdrowie.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSHealthUpdateUsageDescription 'Aplikacja Krokersi może zapisywać dane aktywności w Apple Zdrowie.'" App/Info.plist
-          /usr/libexec/PlistBuddy -c "Add :NSBluetoothAlwaysUsageDescription string 'Aplikacja Krokersi używa Bluetooth do komunikacji z urządzeniami i czujnikami.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSBluetoothAlwaysUsageDescription 'Aplikacja Krokersi używa Bluetooth do komunikacji z urządzeniami i czujnikami.'" App/Info.plist
-          /usr/libexec/PlistBuddy -c "Add :NSMotionUsageDescription string 'Aplikacja Krokersi używa czujników do zliczania kroków.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSMotionUsageDescription 'Aplikacja Krokersi używa czujników do zliczania kroków.'" App/Info.plist
-          /usr/libexec/PlistBuddy -c "Add :NSLocationWhenInUseUsageDescription string 'Aplikacja Krokersi używa GPS do zapisu trasy na mapie.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSLocationWhenInUseUsageDescription 'Aplikacja Krokersi używa GPS do zapisu trasy na mapie.'" App/Info.plist
-          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Aplikacja wymaga dostępu do aparatu, aby móc zrobić zdjęcie i ustawić je jako awatar w profilu użytkownika.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSCameraUsageDescription 'Aplikacja wymaga dostępu do aparatu, aby móc zrobić zdjęcie i ustawić je jako awatar w profilu użytkownika.'" App/Info.plist
-          /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 'Aplikacja wymaga dostępu do galerii, abyś mógł wybrać zdjęcie i ustawić je jako awatar w profilu użytkownika.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryUsageDescription 'Aplikacja wymaga dostępu do galerii, abyś mógł wybrać zdjęcie i ustawić je jako awatar w profilu użytkownika.'" App/Info.plist
-          /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string 'Aplikacja wymaga dostępu do dodawania zdjęć do biblioteki.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryAddUsageDescription 'Aplikacja wymaga dostępu do dodawania zdjęć do biblioteki.'" App/Info.plist
-          /usr/libexec/PlistBuddy -c "Add :GADApplicationIdentifier string 'ca-app-pub-6681851361306996~8893544009'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :GADApplicationIdentifier 'ca-app-pub-6681851361306996~8893544009'" App/Info.plist
-          /usr/libexec/PlistBuddy -c "Add :NSUserTrackingUsageDescription string 'Zgoda na reklamy pozwala utrzymać darmową wersję Krokersów.'" App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSUserTrackingUsageDescription 'Zgoda na reklamy pozwala utrzymać darmową wersję Krokersów.'" App/Info.plist
+          plist_path = "App/Info.plist"
+          with open(plist_path, "rb") as f:
+              plist = plistlib.load(f)
 
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0.1" App/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 1.0.1" App/Info.plist
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" App/Info.plist
+          plist["NSHealthShareUsageDescription"] = "Aplikacja Krokersi odczytuje liczbę kroków z Apple Zdrowie, aby synchronizować aktywność ze smartwatcha i zliczać wyniki w rywalizacjach."
+          plist["NSHealthUpdateUsageDescription"] = "Aplikacja Krokersi może zapisywać dane aktywności w Apple Zdrowie."
+          plist["NSBluetoothAlwaysUsageDescription"] = "Aplikacja Krokersi używa Bluetooth do komunikacji z urządzeniami i czujnikami."
+          plist["NSMotionUsageDescription"] = "Aplikacja Krokersi używa czujników do zliczania kroków."
+          plist["NSLocationWhenInUseUsageDescription"] = "Aplikacja Krokersi używa GPS do zapisu trasy na mapie."
+          plist["NSCameraUsageDescription"] = "Aplikacja wymaga dostępu do aparatu, aby móc zrobić zdjęcie i ustawić je jako awatar w profilu użytkownika."
+          plist["NSPhotoLibraryUsageDescription"] = "Aplikacja wymaga dostępu do galerii, abyś mógł wybrać zdjęcie i ustawić je jako awatar w profilu użytkownika."
+          plist["NSPhotoLibraryAddUsageDescription"] = "Aplikacja wymaga dostępu do dodawania zdjęć do biblioteki."
+          plist["GADApplicationIdentifier"] = "ca-app-pub-6681851361306996~8893544009"
+          plist["NSUserTrackingUsageDescription"] = "Zgoda na reklamy pozwala utrzymać darmową wersję Krokersów."
+          plist["CFBundleShortVersionString"] = "1.0.1"
+          plist["CFBundleVersion"] = str(os.environ.get("BUILD_NUMBER", "1"))
+
+          with open(plist_path, "wb") as f:
+              plistlib.dump(plist, f)
+
+          print("Verified GADApplicationIdentifier:", repr(plist["GADApplicationIdentifier"]))
+          print("Verified Version:", plist["CFBundleShortVersionString"], plist["CFBundleVersion"])
+          PYEOF
 
           xcode-project use-profiles
           if ! xcode-project build-ipa --project "App.xcodeproj" --scheme "App"; then
