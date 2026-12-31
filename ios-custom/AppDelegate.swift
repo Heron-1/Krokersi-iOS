@@ -7,11 +7,10 @@ import WebKit
 class AppDelegate: UIResponder, UIApplicationDelegate {
 
     var window: UIWindow?
+    private var bridgeAttachAttempts = 0
+    private var isBridgeAttached = false
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        DispatchQueue.main.async { [weak self] in
-            self?.attachHealthBridgeIfReady()
-        }
         return true
     }
 
@@ -24,6 +23,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
+        if !isBridgeAttached {
+            bridgeAttachAttempts = 0
+        }
         attachHealthBridgeIfReady()
         KrokersiHealthManager.shared.syncOnForegroundIfNeeded()
     }
@@ -39,15 +41,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     private func attachHealthBridgeIfReady() {
-        guard let bridgeVC = window?.rootViewController as? CAPBridgeViewController else { return }
-        if let webView = bridgeVC.webView {
+        if let bridgeVC = window?.rootViewController as? CAPBridgeViewController,
+           bridgeVC.isViewLoaded,
+           let webView = bridgeVC.webView {
+            isBridgeAttached = true
             KrokersiHealthManager.shared.attach(to: webView)
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                guard let vc = self?.window?.rootViewController as? CAPBridgeViewController,
-                      let wv = vc.webView else { return }
-                KrokersiHealthManager.shared.attach(to: wv)
-            }
+            return
+        }
+
+        guard bridgeAttachAttempts < 15 else { return }
+        bridgeAttachAttempts += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.attachHealthBridgeIfReady()
         }
     }
 }
@@ -78,24 +83,37 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
     private var lastAutoSyncTime: TimeInterval = 0
     private var lastBgObserverSyncTime: TimeInterval = 0
 
-    private static let dayFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = TimeZone.current
-        df.dateFormat = "yyyy-MM-dd"
-        return df
-    }()
-
     private override init() {
         super.init()
+    }
+
+    // MARK: - Thread-safe Date Helpers
+
+    private func formatDateKey(_ date: Date) -> String {
+        let comps = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 1970, comps.month ?? 1, comps.day ?? 1)
+    }
+
+    private func todayDateStr() -> String {
+        return formatDateKey(Date())
+    }
+
+    private func hasHealthShareDescription() -> Bool {
+        guard let desc = Bundle.main.object(forInfoDictionaryKey: "NSHealthShareUsageDescription") as? String else {
+            return false
+        }
+        return !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     // MARK: - WebView Bridge Attachment
 
     func attach(to webView: WKWebView) {
         let work = {
+            let initialSteps = self.defaults.integer(forKey: "krokersi_today_steps")
+            let mode = self.getStepMode()
+
             if self.attachedWebView === webView {
-                self.injectBootstrap(into: webView)
+                self.injectBootstrap(into: webView, initialSteps: initialSteps, mode: mode)
                 return
             }
             if let old = self.attachedWebView {
@@ -107,12 +125,12 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
             ucc.add(self, name: Self.handlerName)
 
             let script = WKUserScript(
-                source: Self.bootstrapJS(initialSteps: self.getCachedEffectiveTodaySteps(), mode: self.getStepMode()),
+                source: Self.bootstrapJS(initialSteps: initialSteps, mode: mode),
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: true
             )
             ucc.addUserScript(script)
-            self.injectBootstrap(into: webView)
+            self.injectBootstrap(into: webView, initialSteps: initialSteps, mode: mode)
         }
 
         if Thread.isMainThread {
@@ -122,8 +140,8 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
         }
     }
 
-    private func injectBootstrap(into webView: WKWebView) {
-        let js = Self.bootstrapJS(initialSteps: getCachedEffectiveTodaySteps(), mode: getStepMode())
+    private func injectBootstrap(into webView: WKWebView, initialSteps: Int, mode: String) {
+        let js = Self.bootstrapJS(initialSteps: initialSteps, mode: mode)
         DispatchQueue.main.async {
             webView.evaluateJavaScript(js, completionHandler: nil)
         }
@@ -195,11 +213,7 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
         }
     }
 
-    // MARK: - State & Preferences
-
-    private func todayDateStr() -> String {
-        return Self.dayFormatter.string(from: Date())
-    }
+    // MARK: - State & Preferences (all mutations serialized on syncQueue)
 
     private func clampSteps(_ val: Int) -> Int {
         return max(0, min(val, Self.maxDailySteps))
@@ -283,42 +297,48 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
             } else if prev != newUid {
                 self.defaults.set(newUid, forKey: "krokersi_user_id")
             }
-            self.setupBackgroundDeliveryIfAuthorized()
             self.syncOnForegroundIfNeeded()
         }
     }
 
     private func handleSetStepMode(_ rawMode: String) {
-        let mode: String
-        if rawMode == Self.modeWatchOnly {
-            mode = Self.modeWatchOnly
-        } else if rawMode == Self.modePhoneOnly {
-            mode = Self.modePhoneOnly
-        } else {
-            mode = Self.modeAuto
+        syncQueue.async { [weak self] in
+            guard let self = self else { return }
+            let mode: String
+            if rawMode == Self.modeWatchOnly {
+                mode = Self.modeWatchOnly
+            } else if rawMode == Self.modePhoneOnly {
+                mode = Self.modePhoneOnly
+            } else {
+                mode = Self.modeAuto
+            }
+            self.defaults.set(mode, forKey: "krokersi_step_mode")
+            _ = self.getCachedEffectiveTodaySteps()
+            self.pushStatusToWeb()
+            self.requestAuthorizationIfNeededAndSync(forceOverride: true, userInitiated: false)
         }
-        defaults.set(mode, forKey: "krokersi_step_mode")
-        _ = getCachedEffectiveTodaySteps()
-        pushStatusToWeb()
-        requestAuthorizationIfNeededAndSync(forceOverride: true, userInitiated: false)
     }
 
     private func handleSyncAdminOffset(dateStr: String, offset: Int) {
-        let today = todayDateStr()
-        guard dateStr == today else { return }
-        let prevOffset = getTodayAdminOffset()
-        setTodayAdminOffset(offset, dateStr: today)
-        let eff = getCachedEffectiveTodaySteps()
-        updateWebLocalSteps(eff)
-        if prevOffset != offset {
-            pushStatusToWeb()
+        syncQueue.async { [weak self] in
+            guard let self = self else { return }
+            let today = self.todayDateStr()
+            guard dateStr == today else { return }
+            let prevOffset = self.getTodayAdminOffset()
+            self.setTodayAdminOffset(offset, dateStr: today)
+            let eff = self.getCachedEffectiveTodaySteps()
+            self.updateWebLocalSteps(eff)
+            if prevOffset != offset {
+                self.pushStatusToWeb()
+            }
         }
     }
 
-    // MARK: - HealthKit Authorization & Background Delivery
+    // MARK: - HealthKit Authorization & Observer
 
     private func checkAuthorizationState(completion: @escaping (Bool, Bool) -> Void) {
         guard HKHealthStore.isHealthDataAvailable(),
+              hasHealthShareDescription(),
               let store = healthStore,
               let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else {
             completion(false, false)
@@ -333,18 +353,11 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
         }
     }
 
-    func setupBackgroundDeliveryIfAuthorized() {
-        guard !getUserId().isEmpty else { return }
-        checkAuthorizationState { [weak self] available, connected in
-            guard let self = self, available, connected else { return }
-            self.registerObserverQuery()
-        }
-    }
-
     private func registerObserverQuery() {
         syncQueue.async { [weak self] in
             guard let self = self,
                   self.observerQuery == nil,
+                  self.hasHealthShareDescription(),
                   let store = self.healthStore,
                   let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return }
 
@@ -367,7 +380,6 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
             }
             self.observerQuery = query
             store.execute(query)
-            store.enableBackgroundDelivery(for: stepType, frequency: .immediate) { _, _ in }
         }
     }
 
@@ -396,6 +408,7 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
 
     private func connectHealthKit() {
         guard HKHealthStore.isHealthDataAvailable(),
+              hasHealthShareDescription(),
               let store = healthStore,
               let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else {
             emitError("Apple Zdrowie (HealthKit) nie jest dostępne na tym urządzeniu.")
@@ -408,13 +421,15 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
             if status == .unnecessary {
                 self.openHealthSettings()
             } else {
-                store.requestAuthorization(toShare: [], read: [stepType]) { success, error in
-                    if success {
-                        self.registerObserverQuery()
-                        self.performSync(forceOverride: false, userInitiated: true, completion: nil)
-                    } else {
-                        self.emitError(error?.localizedDescription ?? "Brak uprawnień Apple Zdrowie.")
-                        self.pushStatusToWeb()
+                DispatchQueue.main.async {
+                    store.requestAuthorization(toShare: [], read: [stepType]) { success, error in
+                        if success {
+                            self.registerObserverQuery()
+                            self.performSync(forceOverride: false, userInitiated: true, completion: nil)
+                        } else {
+                            self.emitError(error?.localizedDescription ?? "Brak uprawnień Apple Zdrowie.")
+                            self.pushStatusToWeb()
+                        }
                     }
                 }
             }
@@ -423,6 +438,7 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
 
     private func requestAuthorizationIfNeededAndSync(forceOverride: Bool, userInitiated: Bool) {
         guard HKHealthStore.isHealthDataAvailable(),
+              hasHealthShareDescription(),
               let store = healthStore,
               let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else {
             if userInitiated {
@@ -435,15 +451,17 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
         store.getRequestStatusForAuthorization(toShare: [], read: [stepType]) { [weak self] status, _ in
             guard let self = self else { return }
             if status == .shouldRequest {
-                store.requestAuthorization(toShare: [], read: [stepType]) { success, error in
-                    if success {
-                        self.registerObserverQuery()
-                        self.performSync(forceOverride: forceOverride, userInitiated: userInitiated, completion: nil)
-                    } else {
-                        if userInitiated {
-                            self.emitError(error?.localizedDescription ?? "Brak uprawnień Apple Zdrowie.")
+                DispatchQueue.main.async {
+                    store.requestAuthorization(toShare: [], read: [stepType]) { success, error in
+                        if success {
+                            self.registerObserverQuery()
+                            self.performSync(forceOverride: forceOverride, userInitiated: userInitiated, completion: nil)
+                        } else {
+                            if userInitiated {
+                                self.emitError(error?.localizedDescription ?? "Brak uprawnień Apple Zdrowie.")
+                            }
+                            self.pushStatusToWeb()
                         }
-                        self.pushStatusToWeb()
                     }
                 }
             } else {
@@ -545,7 +563,7 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
             return
         }
         let dayEnd = (dayOffset == 0) ? now : nextDayStart
-        let dayKey = Self.dayFormatter.string(from: dayStart)
+        let dayKey = formatDateKey(dayStart)
         let datePred = HKQuery.predicateForSamples(withStart: dayStart, end: dayEnd, options: .strictStartDate)
 
         let sampleQuery = HKSampleQuery(sampleType: stepType, predicate: datePred, limit: HKObjectQueryNoLimit, sortDescriptors: nil) { [weak self] _, samples, _ in
@@ -654,6 +672,7 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
                 return
             }
             guard HKHealthStore.isHealthDataAvailable(),
+                  self.hasHealthShareDescription(),
                   let store = self.healthStore,
                   let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else {
                 if userInitiated {
@@ -840,45 +859,47 @@ final class KrokersiHealthManager: NSObject, WKScriptMessageHandler {
     private func pushStatusToWeb() {
         checkAuthorizationState { [weak self] available, connected in
             guard let self = self else { return }
-            self.resetDayCacheIfNeeded()
-            let eff = self.getCachedEffectiveTodaySteps()
-            let mode = self.getStepMode()
-            let watchSteps = self.defaults.integer(forKey: "krokersi_today_watch_steps")
-            let phoneSteps = self.defaults.integer(forKey: "krokersi_today_phone_steps")
-            let allSteps = self.defaults.integer(forKey: "krokersi_today_all_steps")
-            let lastSyncMs = Int64(self.defaults.double(forKey: "krokersi_last_sync_ts"))
-            let lastSource = self.defaults.string(forKey: "krokersi_last_source") ?? ""
-            let hasWatch = self.defaults.bool(forKey: "krokersi_has_watch_source")
-            let ignoredManual = self.defaults.integer(forKey: "krokersi_ignored_manual")
+            self.syncQueue.async {
+                self.resetDayCacheIfNeeded()
+                let eff = self.getCachedEffectiveTodaySteps()
+                let mode = self.getStepMode()
+                let watchSteps = self.defaults.integer(forKey: "krokersi_today_watch_steps")
+                let phoneSteps = self.defaults.integer(forKey: "krokersi_today_phone_steps")
+                let allSteps = self.defaults.integer(forKey: "krokersi_today_all_steps")
+                let lastSyncMs = Int64(self.defaults.double(forKey: "krokersi_last_sync_ts"))
+                let lastSource = self.defaults.string(forKey: "krokersi_last_source") ?? ""
+                let hasWatch = self.defaults.bool(forKey: "krokersi_has_watch_source")
+                let ignoredManual = self.defaults.integer(forKey: "krokersi_ignored_manual")
 
-            let dict: [String: Any] = [
-                "platform": "ios",
-                "available": available,
-                "needsUpdate": false,
-                "connected": connected,
-                "backgroundSupported": available,
-                "backgroundGranted": connected,
-                "lastSource": lastSource,
-                "hasWatchSource": hasWatch,
-                "lastSyncTs": lastSyncMs,
-                "todaySteps": eff,
-                "phoneTodaySteps": phoneSteps,
-                "hcTodaySteps": watchSteps,
-                "watchTodaySteps": watchSteps,
-                "hcAllTodaySteps": allSteps,
-                "stepMode": mode,
-                "ignoredManualSteps": ignoredManual,
-                "acRejectedToday": 0,
-                "acLastReason": ""
-            ]
+                let dict: [String: Any] = [
+                    "platform": "ios",
+                    "available": available,
+                    "needsUpdate": false,
+                    "connected": connected,
+                    "backgroundSupported": false,
+                    "backgroundGranted": false,
+                    "lastSource": lastSource,
+                    "hasWatchSource": hasWatch,
+                    "lastSyncTs": lastSyncMs,
+                    "todaySteps": eff,
+                    "phoneTodaySteps": phoneSteps,
+                    "hcTodaySteps": watchSteps,
+                    "watchTodaySteps": watchSteps,
+                    "hcAllTodaySteps": allSteps,
+                    "stepMode": mode,
+                    "ignoredManualSteps": ignoredManual,
+                    "acRejectedToday": 0,
+                    "acLastReason": ""
+                ]
 
-            guard let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
-                  let jsonStr = String(data: data, encoding: .utf8) else { return }
+                guard let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
+                      let jsonStr = String(data: data, encoding: .utf8) else { return }
 
-            DispatchQueue.main.async {
-                guard let wv = self.attachedWebView else { return }
-                let js = "window.__krokersiIOSLocalSteps = \(eff); window.__krokersiIOSStepMode = '\(mode)'; if(typeof window.onHealthConnectStatus === 'function') window.onHealthConnectStatus(\(jsonStr));"
-                wv.evaluateJavaScript(js, completionHandler: nil)
+                DispatchQueue.main.async {
+                    guard let wv = self.attachedWebView else { return }
+                    let js = "window.__krokersiIOSLocalSteps = \(eff); window.__krokersiIOSStepMode = '\(mode)'; if(typeof window.onHealthConnectStatus === 'function') window.onHealthConnectStatus(\(jsonStr));"
+                    wv.evaluateJavaScript(js, completionHandler: nil)
+                }
             }
         }
     }
